@@ -301,8 +301,8 @@ func extractMagnetsRedeTorrent(doc *goquery.Document) ([]string, map[string]stri
 // searchRedeTorrent performs the two-step handshake the redestorrents.com
 // search form requires (confirmed 2026-09, after the site's redesign):
 //  1. GET the homepage to obtain a PHPSESSID cookie and scrape the hidden
-//     anti-bot "token" field from the search form.
-//  2. GET index.php?busca=<query>&token=<token> reusing that same cookie.
+//     anti-bot "token" field from the search form, when present.
+//  2. GET index.php?busca=<query>[&token=<token>] reusing that same cookie.
 //
 // Both halves are checked: with either one missing, or with a token minted for
 // a different session, the endpoint 302-redirects to "/". That redirect still
@@ -329,12 +329,14 @@ func searchRedeTorrent(ctx context.Context, req *requester.Requster, baseURL, qu
 	if err != nil {
 		return nil, err
 	}
-	token, exists := homeDoc.Find("input[name=\"token\"]").First().Attr("value")
-	if !exists || token == "" {
-		return nil, fmt.Errorf("could not find search token on homepage")
+	// the token field was dropped from the form in 2026-12; send it only when
+	// the homepage still renders one
+	target := searchURL
+	if token, exists := homeDoc.Find("input[name=\"token\"]").First().Attr("value"); exists && token != "" {
+		target = fmt.Sprintf("%s&token=%s&hp_bot_check=", searchURL, url.QueryEscape(token))
 	}
 
-	searchBody, err := session.Get(ctx, fmt.Sprintf("%s&token=%s&hp_bot_check=", searchURL, token), baseURL, "")
+	searchBody, err := session.Get(ctx, target, baseURL, "")
 	if err != nil {
 		return nil, fmt.Errorf("failed to perform search request: %w", err)
 	}

@@ -260,7 +260,9 @@ func (m *mapCache) Del(_ context.Context, key string) error {
 
 // redeTorrentSite mimics the search handshake of redestorrents.com: the
 // homepage hands out a session cookie and a token bound to it, and index.php
-// redirects to "/" unless it is called back with both.
+// redirects to "/" unless it is called back with both. With omitToken the
+// form carries no token and index.php only needs the busca parameter, which is
+// how the site behaves since 2026-12.
 type redeTorrentSite struct {
 	tokens     map[string]string // session id -> token
 	homeHits   int
@@ -273,7 +275,7 @@ func (s *redeTorrentSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/index.php" {
 		s.searchHits++
 		cookie, err := r.Cookie("PHPSESSID")
-		if err != nil || s.tokens[cookie.Value] != r.URL.Query().Get("token") {
+		if !s.omitToken && (err != nil || s.tokens[cookie.Value] != r.URL.Query().Get("token")) {
 			http.Redirect(w, r, "/", http.StatusFound)
 			return
 		}
@@ -342,12 +344,16 @@ func Test_searchRedeTorrent(t *testing.T) {
 		}
 	})
 
-	t.Run("fails when the homepage carries no token", func(t *testing.T) {
+	t.Run("searches without a token when the form no longer has one", func(t *testing.T) {
 		site := &redeTorrentSite{omitToken: true}
 		req, _, baseURL := newSearchTestServer(t, site)
 
-		if _, err := searchRedeTorrent(context.Background(), req, baseURL, "jackie brown"); err == nil {
-			t.Error("expected an error when the search form has no token")
+		doc, err := searchRedeTorrent(context.Background(), req, baseURL, "jackie brown")
+		if err != nil {
+			t.Fatalf("searchRedeTorrent() error = %v", err)
+		}
+		if got, want := doc.Find("a.cover-link").AttrOr("href", ""), "https://site/jackie brown/"; got != want {
+			t.Errorf("result link = %q, want %q", got, want)
 		}
 	})
 
