@@ -48,6 +48,8 @@ var commonWebsiteSLDs = []string{
 	"sitedetorrents",
 	"vamostorrent",
 	"AZTORRENTS",
+	"comoeubaixo",
+	"baixarapido",
 }
 
 var websitePatterns = []string{
@@ -92,6 +94,27 @@ func RemoveKnownWebsites(title string) string {
 	for _, re := range regexes {
 		title = re.ReplaceAllString(title, "")
 	}
-	title = strings.TrimSpace(title)
+	title = stripFileNamePrefix(title)
+	title = strings.Trim(title, " .-_")
 	return title
+}
+
+var videoExtSeparator = regexp.MustCompile(`(?i)\.(mkv|mp4|avi)\.`)
+var episodeOrYear = regexp.MustCompile(`(?i)S\d{1,2}E\d{1,3}|\b(19|20)\d{2}\b`)
+var leadingReleaseTags = regexp.MustCompile(`(?i)^(?:(?:\d\.\d|dublado|dual|audio|legendado|nacional)[ ._-]*)+`)
+
+// stripFileNamePrefix drops a file name glued in front of the release name,
+// as in "HIDRATORRENTS.ORG.-S01E03-1080P-.MKV.Show S01E03 WEB-DL 1080p".
+// The part after the last ".mkv." is kept only when it carries an episode
+// or a year, so names where the extension is just a separator stay intact.
+func stripFileNamePrefix(title string) string {
+	locs := videoExtSeparator.FindAllStringIndex(title, -1)
+	if len(locs) == 0 {
+		return title
+	}
+	rest := strings.TrimLeft(title[locs[len(locs)-1][1]:], " .-_")
+	if !episodeOrYear.MatchString(rest) {
+		return title
+	}
+	return leadingReleaseTags.ReplaceAllString(rest, "")
 }
