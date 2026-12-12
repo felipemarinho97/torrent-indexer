@@ -96,7 +96,23 @@ func RemoveKnownWebsites(title string) string {
 	}
 	title = stripFileNamePrefix(title)
 	title = strings.Trim(title, " .-_")
-	return title
+	return stripLeadingAudioTags(title)
+}
+
+var leadingAudioWord = regexp.MustCompile(`(?i)dublado|legendado|nacional|audio`)
+
+// stripLeadingAudioTags drops "DUBLADO-DUAL-AUDIO-." left in front of the name,
+// but keeps names that merely start with a tag word, as "Dual Survival".
+func stripLeadingAudioTags(title string) string {
+	lead := leadingReleaseTags.FindString(title)
+	if lead == "" || !leadingAudioWord.MatchString(lead) {
+		return title
+	}
+	rest := strings.Trim(title[len(lead):], " .-_")
+	if rest == "" || LacksName(rest) {
+		return title
+	}
+	return rest
 }
 
 var videoExtSeparator = regexp.MustCompile(`(?i)\.(mkv|mp4|avi)\.`)
