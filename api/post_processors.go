@@ -16,7 +16,8 @@ import (
 // CleanupTitleWebsites removes unwanted characters from the title
 func CleanupTitleWebsites(_ *Indexer, _ *http.Request, torrents []schema.IndexedTorrent) []schema.IndexedTorrent {
 	for i := range torrents {
-		torrents[i].Title = utils.RemoveKnownWebsites(torrents[i].Title)
+		title := utils.RemoveKnownWebsites(torrents[i].Title)
+		torrents[i].Title = utils.FillMissingName(title, torrents[i].OriginalTitle, torrents[i].Year)
 	}
 	return torrents
 }
