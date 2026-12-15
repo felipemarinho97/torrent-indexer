@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +11,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
@@ -23,7 +26,7 @@ import (
 
 var starck_filmes = IndexerMeta{
 	Label:       "starck_filmes",
-	URL:         utils.GetIndexerURLFromEnv("INDEXER_STARCK_FILMES_URL", "https://starckfilmesbr4.com/"),
+	URL:         utils.GetIndexerURLFromEnv("INDEXER_STARCK_FILMES_URL", "https://starckfilmesbr5.com/"),
 	SearchURL:   "?s=",
 	PagePattern: "page/%s",
 }
@@ -41,6 +44,8 @@ func (i *Indexer) HandlerStarckFilmesIndexer(w http.ResponseWriter, r *http.Requ
 	// supported query params: q, page, filter_results
 	q := r.URL.Query().Get("q")
 	page := r.URL.Query().Get("page")
+
+	wantedSeason := starckWantedSeason(q)
 
 	// URL encode query param
 	q = url.QueryEscape(q)
@@ -98,6 +103,8 @@ func (i *Indexer) HandlerStarckFilmesIndexer(w http.ResponseWriter, r *http.Requ
 		_ = i.requester.ExpireDocument(ctx, url)
 		logging.DebugWithRequest(r).Str("url", url).Msg("No links found, expiring cache")
 	}
+
+	links = filterStarckSeason(links, wantedSeason)
 
 	// extract each torrent link
 	indexedTorrents := utils.ParallelFlatMap(links, func(link string) ([]schema.IndexedTorrent, error) {
@@ -191,11 +198,15 @@ func getTorrentStarckFilmesOrion(ctx context.Context, i *Indexer, doc *goquery.D
 	panel := doc.Find("section.o-dl")
 	postID, _ := panel.Attr("data-o-post")
 
-	var magnets []starckMagnet
+	type download struct {
+		group, index, kind string
+		magnet             starckMagnet
+	}
+	var downloads []*download
 	panel.Find("section.o-lista").Each(func(_ int, group *goquery.Selection) {
 		groupName := strings.TrimSpace(group.Find(".o-grupo-nome").Text())
 		groupAudio := starckGroupAudio(groupName)
-		group.Find("button.o-link-abrir[data-o-magnet]").Each(func(_ int, b *goquery.Selection) {
+		group.Find("button.o-link-abrir[data-o-magnet='1']").Each(func(_ int, b *goquery.Selection) {
 			item := b.Closest(".o-link-item")
 			label := strings.TrimSpace(item.Find(".o-arquivo-info b").Text())
 			size := ""
@@ -207,18 +218,47 @@ func getTorrentStarckFilmesOrion(ctx context.Context, i *Indexer, doc *goquery.D
 			groupKey, _ := b.Attr("data-o-group")
 			index, _ := b.Attr("data-o-index")
 			kind, _ := b.Attr("data-o-kind")
-			magnetLink, err := revealStarckDownload(ctx, i, link, postID, groupKey, index, kind)
+			downloads = append(downloads, &download{group: groupKey, index: index, kind: kind,
+				magnet: starckMagnet{audio: groupAudio, size: size, fallbackTitle: fallback}})
+		})
+	})
+
+	revealCtx, cancel := context.WithTimeout(ctx, starckRevealBudget)
+	defer cancel()
+	var postponed atomic.Int32
+	var wg sync.WaitGroup
+	for _, d := range downloads {
+		wg.Add(1)
+		go func(d *download) {
+			defer wg.Done()
+			magnetLink, err := revealStarckDownload(revealCtx, i, link, postID, d.group, d.index, d.kind, d.magnet.fallbackTitle)
+			if errors.Is(err, errStarckPostponed) {
+				postponed.Add(1)
+				return
+			}
 			if err != nil {
-				logging.Warn().Err(err).Str("post", postID).Str("group", groupKey).Str("index", index).
+				logging.Warn().Err(err).Str("post", postID).Str("group", d.group).Str("index", d.index).
 					Msg("Failed to reveal starck download, skipping")
 				return
 			}
+			d.magnet.link = magnetLink
 			if s := magnetSize(magnetLink); s != "" {
-				size = s
+				d.magnet.size = s
 			}
-			magnets = append(magnets, starckMagnet{link: magnetLink, audio: groupAudio, size: size, fallbackTitle: fallback})
-		})
-	})
+		}(d)
+	}
+	wg.Wait()
+	if n := postponed.Load(); n > 0 {
+		logging.Info().Str("post", postID).Int32("postponed", n).Int("total", len(downloads)).
+			Msg("Starck downloads left for the next search to respect the site rate limit")
+	}
+
+	var magnets []starckMagnet
+	for _, d := range downloads {
+		if d.magnet.link != "" {
+			magnets = append(magnets, d.magnet)
+		}
+	}
 
 	return starckIndexedTorrents(ctx, i, magnets, title, year, link, date), nil
 }
@@ -248,6 +288,120 @@ func magnetSize(magnetLink string) string {
 	return utils.FormatBytes(xl)
 }
 
+const (
+	starckUserAgent = "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:144.0) Gecko/20100101 Firefox/144.0"
+	starckRevealTTL = 7 * 24 * time.Hour
+	// starckRevealBudget is how long a search waits for magnets; the ones already revealed stay
+	// cached, so the next search continues from where this one stopped
+	starckRevealBudget   = 30 * time.Second
+	starckRevealInterval = 2500 * time.Millisecond
+	starckDefaultBackoff = time.Minute
+)
+
+var (
+	errStarckPostponed = errors.New("postponed to respect the site rate limit")
+	starckPace         = newStarckPacer(starckRevealInterval)
+	linkLiberadoSigRE  = regexp.MustCompile(`PAGE_SIG\s*=\s*"([^"]+)"`)
+)
+
+// starckPacer spaces the reveals and stops them for a while when the site answers HTTP 429.
+type starckPacer struct {
+	mu       sync.Mutex
+	interval time.Duration
+	next     time.Time
+	blocked  time.Time
+	// paused is closed, and replaced, to release everyone waiting when a pause starts
+	paused chan struct{}
+}
+
+func newStarckPacer(interval time.Duration) *starckPacer {
+	return &starckPacer{interval: interval, paused: make(chan struct{})}
+}
+
+// wait blocks until the next slot. It returns errStarckPostponed right away when the slot would
+// not fit in the context deadline or the site asked for a pause.
+func (p *starckPacer) wait(ctx context.Context) error {
+	p.mu.Lock()
+	now := time.Now()
+	slot := p.next
+	if slot.Before(now) {
+		slot = now
+	}
+	deadline, hasDeadline := ctx.Deadline()
+	if now.Before(p.blocked) || (hasDeadline && slot.After(deadline)) {
+		p.mu.Unlock()
+		return errStarckPostponed
+	}
+	p.next = slot.Add(p.interval)
+	paused := p.paused
+	p.mu.Unlock()
+
+	timer := time.NewTimer(time.Until(slot))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return errStarckPostponed
+	case <-paused:
+		return errStarckPostponed
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (p *starckPacer) pause(d time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	if until := now.Add(d); until.After(p.blocked) {
+		p.blocked = until
+	}
+	// the waiters are gone, so their slots are free again
+	p.next = now
+	close(p.paused)
+	p.paused = make(chan struct{})
+}
+
+// pauseOnRateLimit pauses the reveals if the response is HTTP 429, honoring Retry-After.
+func (p *starckPacer) pauseOnRateLimit(resp *http.Response) bool {
+	if resp.StatusCode != http.StatusTooManyRequests {
+		return false
+	}
+	d := starckDefaultBackoff
+	if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s > 0 {
+		d = time.Duration(s) * time.Second
+	}
+	p.pause(d)
+	logging.Warn().Str("host", resp.Request.URL.Host).Dur("pause", d).Msg("Starck rate limit reached, pausing reveals")
+	return true
+}
+
+var (
+	starckQuerySeasonRE = regexp.MustCompile(`(?i)\b(?:temporada\s+|s)0*(\d{1,2})(?:e\d+)?\b`)
+	starckSlugSeasonRE  = regexp.MustCompile(`-0*(\d{1,2})a?-temporada`)
+)
+
+// starckWantedSeason returns the season asked in the query ("... temporada 3", "... S03"), or "".
+func starckWantedSeason(q string) string {
+	if m := starckQuerySeasonRE.FindStringSubmatch(q); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+// filterStarckSeason drops the posts of other seasons before spending requests on their magnets.
+func filterStarckSeason(links []string, season string) []string {
+	if season == "" {
+		return links
+	}
+	var kept []string
+	for _, link := range links {
+		if m := starckSlugSeasonRE.FindStringSubmatch(link); m == nil || m[1] == season {
+			kept = append(kept, link)
+		}
+	}
+	return kept
+}
+
 type starckRevealResponse struct {
 	Success bool `json:"success"`
 	Data    struct {
@@ -256,10 +410,57 @@ type starckRevealResponse struct {
 	} `json:"data"`
 }
 
-func revealStarckDownload(ctx context.Context, i *Indexer, referer, postID, group, index, kind string) (string, error) {
-	cacheKey := fmt.Sprintf("starck_filmes:reveal:%s:%s:%s:%s", postID, group, index, kind)
+// postStarckForm posts the form and repeats the POST when redirected. The site changes domain
+// often and answers 301 on the old one; net/http would follow it as a GET without the body,
+// which admin-ajax rejects with "400 0".
+func postStarckForm(ctx context.Context, target, referer string, form url.Values) (*http.Response, error) {
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	const maxRedirects = 3
+	for redirects := 0; ; redirects++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, strings.NewReader(form.Encode()))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+		req.Header.Set("User-Agent", starckUserAgent)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Referer", referer)
+		req.Header.Set("X-Requested-With", "XMLHttpRequest")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode < 300 || resp.StatusCode > 399 {
+			return resp, nil
+		}
+		location, err := resp.Location()
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, fmt.Errorf("redirect without location (HTTP %d): %w", resp.StatusCode, err)
+		}
+		if redirects == maxRedirects {
+			return nil, fmt.Errorf("stopped after %d redirects", maxRedirects)
+		}
+		target = location.String()
+	}
+}
+
+func revealStarckDownload(ctx context.Context, i *Indexer, referer, postID, group, index, kind, label string) (string, error) {
+	// the label is part of the key because the indexes shift when the post is edited
+	cacheKey := fmt.Sprintf("starck_filmes:magnet:%s:%s:%s:%s:%s", postID, group, index, kind, label)
 	if cached, err := i.redis.Get(ctx, cacheKey); err == nil && len(cached) > 0 {
 		return string(cached), nil
+	}
+
+	if err := starckPace.wait(ctx); err != nil {
+		return "", err
 	}
 
 	form := url.Values{
@@ -270,22 +471,14 @@ func revealStarckDownload(ctx context.Context, i *Indexer, referer, postID, grou
 		"kind":    {kind},
 	}
 	ajaxURL := strings.TrimSuffix(starck_filmes.URL, "/") + "/wp-admin/admin-ajax.php"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ajaxURL, strings.NewReader(form.Encode()))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:144.0) Gecko/20100101 Firefox/144.0")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Referer", referer)
-	req.Header.Set("X-Requested-With", "XMLHttpRequest")
-
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := postStarckForm(ctx, ajaxURL, referer, form)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
+	if starckPace.pauseOnRateLimit(resp) {
+		return "", errStarckPostponed
+	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -296,14 +489,85 @@ func revealStarckDownload(ctx context.Context, i *Indexer, referer, postID, grou
 	if err := json.Unmarshal(body, &reveal); err != nil {
 		return "", fmt.Errorf("failed to parse reveal response (HTTP %d): %w", resp.StatusCode, err)
 	}
-	if !reveal.Success || !strings.HasPrefix(reveal.Data.URL, "magnet:") {
-		return "", fmt.Errorf("reveal returned no magnet: %s", reveal.Data.Message)
+	if !reveal.Success || reveal.Data.URL == "" {
+		return "", fmt.Errorf("reveal returned no link: %s", reveal.Data.Message)
 	}
 
-	if err := i.redis.Set(ctx, cacheKey, []byte(reveal.Data.URL)); err != nil {
+	magnetLink := reveal.Data.URL
+	if !strings.HasPrefix(magnetLink, "magnet:") {
+		magnetLink, err = resolveLinkLiberado(ctx, magnetLink, referer)
+		if err != nil {
+			return "", fmt.Errorf("failed to resolve download page: %w", err)
+		}
+	}
+
+	if err := i.redis.SetWithExpiration(ctx, cacheKey, []byte(magnetLink), starckRevealTTL); err != nil {
 		logging.Error().Err(err).Str("key", cacheKey).Msg("Failed to cache starck magnet")
 	}
-	return reveal.Data.URL, nil
+	return magnetLink, nil
+}
+
+// resolveLinkLiberado follows the intermediate download page (linkliberado): the page carries
+// a signature that must be sent back to the same URL, which then answers {"magnet": "..."}.
+func resolveLinkLiberado(ctx context.Context, pageURL, referer string) (string, error) {
+	u, err := url.Parse(pageURL)
+	if err != nil {
+		return "", err
+	}
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return "", fmt.Errorf("unsupported link scheme %q", u.Scheme)
+	}
+
+	page, err := getStarckPage(ctx, pageURL, referer, "text/html")
+	if err != nil {
+		return "", err
+	}
+	sig := linkLiberadoSigRE.FindSubmatch(page)
+	if sig == nil {
+		return "", fmt.Errorf("page signature not found on %s", u.Host)
+	}
+
+	query := u.Query()
+	query.Set("ll_magnet", "1")
+	query.Set("ll_s", string(sig[1]))
+	u.RawQuery = query.Encode()
+	body, err := getStarckPage(ctx, u.String(), pageURL, "application/json")
+	if err != nil {
+		return "", err
+	}
+	var data struct {
+		Magnet string `json:"magnet"`
+	}
+	if err := json.Unmarshal(body, &data); err != nil {
+		return "", fmt.Errorf("failed to parse magnet response: %w", err)
+	}
+	if !strings.HasPrefix(data.Magnet, "magnet:") {
+		return "", fmt.Errorf("%s returned no magnet", u.Host)
+	}
+	return data.Magnet, nil
+}
+
+func getStarckPage(ctx context.Context, target, referer, accept string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", starckUserAgent)
+	req.Header.Set("Accept", accept)
+	req.Header.Set("Referer", referer)
+
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if starckPace.pauseOnRateLimit(resp) {
+		return nil, errStarckPostponed
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s answered HTTP %d", req.URL.Host, resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 }
 
 // getTorrentStarckFilmesLegacy parses the previous layout, with magnets (or data-u
