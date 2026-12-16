@@ -96,6 +96,20 @@ func (g *Goscrape) SetTimeout(timeout time.Duration) {
 	g.timeout = timeout
 }
 
+// Close releases the connection to the tracker, if one was opened
+func (g *Goscrape) Close() error {
+	g.Lock()
+	defer g.Unlock()
+
+	if g.conn == nil {
+		return nil
+	}
+	err := g.conn.Close()
+	g.conn = nil
+	g.session = time.Time{}
+	return err
+}
+
 func (g *Goscrape) transactionID() uint32 {
 	return uint32(rand.Int31())
 }
