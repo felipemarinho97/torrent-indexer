@@ -47,38 +47,24 @@ func setPeersToCache(ctx context.Context, r *cache.Redis, infoHash string, peer,
 	return nil
 }
 
-func GetLeechsAndSeeds(ctx context.Context, r *cache.Redis, m *monitoring.Metrics, infoHash string, trackers []string) (int, int, error) {
-	leech, seed, err := getPeersFromCache(ctx, r, infoHash)
-	if err != nil {
-		m.CacheHits.WithLabelValues("peers").Inc()
-		logging.Debug().Str("info_hash", infoHash).Msg("Unable to get peers from cache")
-	} else {
-		m.CacheMisses.WithLabelValues("peers").Inc()
-		logging.Debug().Str("info_hash", infoHash).Int("leech", leech).Int("seed", seed).Msg("Retrieved peers from cache")
-		return leech, seed, nil
-	}
+// scrapeTrackers queries every tracker in its own goroutine. The channels hold one
+// result per tracker, so a goroutine can always deliver its result and exit, even
+// when the caller stopped reading after a timeout or an early answer.
+func scrapeTrackers(infoHash string, trackers []string) (<-chan peers, <-chan error) {
+	peerChan := make(chan peers, len(trackers))
+	errChan := make(chan error, len(trackers))
 
-	var peerChan = make(chan peers)
-	var errChan = make(chan error)
-
-	additionalTrackers := getAdditionalTrackers(ctx, r)
-	allTrackers := make([]string, 0, len(trackers)+len(additionalTrackers))
-	allTrackers = append(allTrackers, trackers...)
-	allTrackers = append(allTrackers, additionalTrackers...)
-	allTrackers = utils.StableUniq(allTrackers)
-
-	for _, tracker := range allTrackers {
+	for _, tracker := range trackers {
 		go func(tracker string) {
-			// get peers and seeds from redis first
 			scraper, err := New(tracker)
 			if err != nil {
 				errChan <- err
 				return
 			}
+			defer scraper.Close()
 
 			scraper.SetTimeout(500 * time.Millisecond)
 
-			// get peers and seeds from redis first
 			res, err := scraper.Scrape([]byte(infoHash))
 			if err != nil {
 				errChan <- err
@@ -91,6 +77,28 @@ func GetLeechsAndSeeds(ctx context.Context, r *cache.Redis, m *monitoring.Metric
 			}
 		}(tracker)
 	}
+
+	return peerChan, errChan
+}
+
+func GetLeechsAndSeeds(ctx context.Context, r *cache.Redis, m *monitoring.Metrics, infoHash string, trackers []string) (int, int, error) {
+	leech, seed, err := getPeersFromCache(ctx, r, infoHash)
+	if err != nil {
+		m.CacheHits.WithLabelValues("peers").Inc()
+		logging.Debug().Str("info_hash", infoHash).Msg("Unable to get peers from cache")
+	} else {
+		m.CacheMisses.WithLabelValues("peers").Inc()
+		logging.Debug().Str("info_hash", infoHash).Int("leech", leech).Int("seed", seed).Msg("Retrieved peers from cache")
+		return leech, seed, nil
+	}
+
+	additionalTrackers := getAdditionalTrackers(ctx, r)
+	allTrackers := make([]string, 0, len(trackers)+len(additionalTrackers))
+	allTrackers = append(allTrackers, trackers...)
+	allTrackers = append(allTrackers, additionalTrackers...)
+	allTrackers = utils.StableUniq(allTrackers)
+
+	peerChan, errChan := scrapeTrackers(infoHash, allTrackers)
 
 	// prefer the first non-zero response
 	timeout := time.After(500 * time.Millisecond)
